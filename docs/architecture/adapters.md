@@ -39,14 +39,16 @@ authorize file reads.
 Shared dispatch assembles selected files relative to the actual run working
 directory. It rejects escaping paths, symlinks, Git metadata and nonregular or
 non-text files, and bounds reads and serialized context. Files are selected for
-each call; continuations do not inherit selections or prior model output.
+each call; continuations do not inherit file selections. Stateless supplied-text
+read-only continuations also receive bounded prior-response context, described below.
 Automatic diffs require all three: positive attachment capability,
 `supplied-text` mode and `read_only` dispatch. Host workspaces compare current
 contents with `HEAD`; owned Crew run workspaces use their recorded branch point,
 persisted on the reviewer for continuation. Missing baseline metadata is an
 omission, not a fallback to a guessed branch. Non-Git and nested working
 directories are omitted rather than expanding the selected workspace.
-Named files take priority within one serialized-context and raw-byte budget.
+Named files take priority within one serialized-context and raw-byte budget,
+followed by prior-response text and then automatic patches.
 Bounded Git metadata/raw-object reads and Crew's file reader feed an in-process
 patch builder; it does not invoke worktree diff, textconv or clean filters.
 Additional scan limits and whole-patch omissions are explicit. Renames are
@@ -57,10 +59,29 @@ They are not OS filesystem isolation against a concurrent attacker repeatedly
 replacing and restoring ancestor directories; portable Node provides no
 directory-handle-relative open chain.
 
-Loopback endpoints can receive repository context. Remote endpoints require
+For capable supplied-text read-only adapters without native resume, continuation
+captures the immediate prior turn under the run-state append lock, before its
+status resets to running. Only completed success/partial output is eligible;
+partial status remains explicit. Error, cancelled, empty or malformed records
+produce an omission, without falling back to an older turn. Persisted output
+survives server restarts. No previous prompts or result metadata are replayed.
+
+`RepositoryFileContext.previousResponse` holds a verbatim UTF-8-safe excerpt
+(up to 16 KiB) with source run/turn, prior status and completeness, or an omission
+reason. It shares the serialized request and raw-text budget with files/diffs.
+Warnings expose truncation and omissions. The attachment is untrusted user-role
+JSON, not an assistant turn or system policy; current instructions govern and
+prior findings may be stale relative to refreshed source. This is last-response
+context, not full conversation resume. Fresh dispatch and workspace, unknown,
+write, ephemeral or native-resume adapters receive none. The dormant
+`Task.context.previousResults` field is not serialized.
+
+Loopback endpoints can receive repository and prior-response context. Remote endpoints require
 `CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1` in the Crew server environment; otherwise
-assembly skips file and Git context reads and reports `context_egress_skipped`.
-The adapter checks that gate again before sending file or diff contents.
+assembly skips file and Git context reads, withholds prior response text and
+source identifiers, and reports `context_egress_skipped`.
+The adapter checks that gate again before sending file, diff or prior-response
+contents, including when the previous response is the only supplied context.
 Requests with repository context reject HTTP
 redirects, including redirects from a loopback server. Provider errors for
 these requests omit response bodies that could echo source text.

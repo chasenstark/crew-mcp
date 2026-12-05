@@ -569,8 +569,14 @@ do not shell out yourself.
   without checkout tools. When `list_agents.accepts_context_files` is true,
   use explicit `context_files` on `run_agent`, `continue_run`, or each panel
   reviewer to attach relative paths from that run's working directory. Supply
-  paths again and restate the task on continuation; selections and prior model
-  responses are not inherited. Otherwise include needed excerpts in the prompt
+  paths again and restate the task on continuation; file selections are not
+  inherited. Stateless capable read-only continuations receive the immediate
+  prior response, bounded to 16 KiB and the shared budget. Inspect its source
+  turn, success/partial status and completeness; errors, cancellations and
+  missing responses are omitted, never replaced with older reviews. This is
+  not full conversation history, and refreshed source may invalidate prior
+  findings. Restate omitted references; use a fresh run to omit prior-response
+  context. Otherwise include needed excerpts in the prompt
   or peer messages. Capable supplied-text agents in `read_only` mode also receive
   a bounded automatic diff. Host roots compare with current `HEAD`; a known Crew
   implementer worktree compares with its recorded starting commit, including
@@ -580,9 +586,11 @@ do not shell out yourself.
   cannot establish the configured command's capabilities; verify them before
   relying on checkout access. Relay `repo_context.supplied_text_only` warnings
   and never count a supplied-text answer as an independent checkout review.
-  Named files take priority over patches within the shared context budget.
+  Named files take priority, then prior-response text, then patches within the
+  shared context budget.
   Attachments are bounded and may omit whole files or patches. Relay
-  `context_truncated`, `context_file_omitted`, `context_diff_incomplete`, and
+  `context_truncated`, `context_file_omitted`, `context_diff_incomplete`,
+  `context_previous_response_truncated`, `context_previous_response_omitted`, and
   `context_egress_skipped` warnings; never treat an incomplete review as complete.
   Check the stated baseline and omissions; a missing source baseline or scan
   limit is not an empty diff. Remote attachments

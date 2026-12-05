@@ -26,6 +26,7 @@ describe('repository context capability', () => {
     expect(warning).toContain('Read-only runs receive bounded automatic review context when allowed');
     expect(warning).toContain('inspect omission warnings');
     expect(warning).toContain('attach context_files');
+    expect(warning).toContain('bounded prior-response context when available');
     expect(warning).toContain('not a complete-workspace or conversational-resume guarantee');
   });
 });

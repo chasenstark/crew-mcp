@@ -547,3 +547,168 @@ describe('automatic review context dispatch', () => {
     expect(h.runStateStore.read(reviewer)?.repositoryReviewSource).toMatchObject({ kind: 'run', sourceRunId: 'alias-impl' });
   });
 });
+
+describe('prior-response continuation context', () => {
+  it('carries only the immediately prior response through restart and refreshes the repository diff', async () => {
+    const seen: Task[] = [];
+    const h = harness([textAdapter({
+      execute: async (task) => {
+        seen.push(task);
+        return { output: `review response ${seen.length}`, filesModified: [], status: 'success', metadata: {} };
+      },
+    })]);
+    const runId = await dispatch(h);
+    expect(seen[0].context.repoContext?.previousResponse).toBeUndefined();
+    const freshStore = new RunStateStore({ crewHome: h.crewHome, repoRoot: h.root });
+    try {
+      writeFileSync(join(h.root, 'follow-up.txt'), 'new code after original review');
+      const second = await continueRunToolHandler(continueRunInputSchema.parse({
+        run_id: runId, prompt: 'Expand finding 2.',
+      }), extra, { ...depsFor(h), runStateStore: freshStore });
+      expect(second.isError).toBeUndefined();
+      await waitFor(() => seen.length === 2 && freshStore.read(runId)?.status === 'success');
+      expect(seen[1].context.repoContext?.previousResponse).toEqual({
+        kind: 'response', runId, turn: 1, status: 'success', text: 'review response 1', complete: true,
+      });
+      expect(JSON.stringify(seen[1].context.repoContext?.diff)).toContain('new code after original review');
+      expect(seen[1].prompt).toContain('Expand finding 2.');
+      expect(seen[1].prompt).not.toContain('review response 1');
+      const third = await continueRunToolHandler(continueRunInputSchema.parse({
+        run_id: runId, prompt: 'Clarify the latest answer.',
+      }), extra, { ...depsFor(h), runStateStore: freshStore });
+      expect(third.isError).toBeUndefined();
+      await waitFor(() => seen.length === 3 && freshStore.read(runId)?.status === 'success');
+      expect(seen[2].context.repoContext?.previousResponse).toEqual({
+        kind: 'response', runId, turn: 2, status: 'success', text: 'review response 2', complete: true,
+      });
+      expect(JSON.stringify(seen[2].context.repoContext?.previousResponse)).not.toContain('review response 1');
+      expect(freshStore.read(runId)?.prompts[1].summary).toBe('review response 2');
+    } finally {
+      freshStore.closeEventAppendHandles();
+    }
+  });
+
+  it('labels partial prior output separately from whether its text was fully included', async () => {
+    const seen: Task[] = [];
+    const h = harness([textAdapter({
+      execute: async (task) => {
+        seen.push(task);
+        return { output: 'incomplete review findings', filesModified: [], status: seen.length === 1 ? 'partial' : 'success', metadata: {} };
+      },
+    })]);
+    const runId = await dispatch(h);
+    const next = await continueRunToolHandler(continueRunInputSchema.parse({ run_id: runId, prompt: 'Expand finding 2.' }), extra, depsFor(h));
+    expect(next.isError).toBeUndefined();
+    await waitFor(() => seen.length === 2 && h.runStateStore.read(runId)?.status === 'success');
+    expect(seen[1].context.repoContext?.previousResponse).toMatchObject({
+      kind: 'response', turn: 1, status: 'partial', text: 'incomplete review findings', complete: true,
+    });
+  });
+
+  it('persists a terminal warning when a long prior response is truncated', async () => {
+    const seen: Task[] = [];
+    const priorOutput = 'Finding 2: ' + 'x'.repeat(24 * 1024);
+    const h = harness([textAdapter({
+      execute: async (task) => {
+        seen.push(task);
+        return { output: seen.length === 1 ? priorOutput : 'follow-up answer', filesModified: [], status: 'success', metadata: {} };
+      },
+    })]);
+    const runId = await dispatch(h);
+    const next = await continueRunToolHandler(continueRunInputSchema.parse({ run_id: runId, prompt: 'Expand finding 2.' }), extra, depsFor(h));
+    expect(next.isError).toBeUndefined();
+    await waitFor(() => seen.length === 2 && h.runStateStore.read(runId)?.status === 'success');
+    const previous = seen[1].context.repoContext?.previousResponse;
+    expect(previous).toMatchObject({ kind: 'response', turn: 1, status: 'success', complete: false });
+    if (previous?.kind !== 'response') throw new Error('missing prior-response excerpt');
+    expect(previous.text).toMatch(/^Finding 2: /);
+    expect(Buffer.byteLength(previous.text)).toBeLessThanOrEqual(16 * 1024);
+    expect(previous.text.length).toBeLessThan(priorOutput.length);
+    const state = h.runStateStore.read(runId)!;
+    expect(state.warnings).toEqual(expect.arrayContaining([expect.stringContaining('context_previous_response_truncated')]));
+    expect(state.prompts[0].summary).toBe(priorOutput);
+  });
+
+  it.each(['error', 'cancelled', 'empty', 'missing-completion'] as const)('does not resurrect an old review after an immediate %s turn', async (lastTurn) => {
+    const seen: Task[] = [];
+    const h = harness([textAdapter({
+      execute: async (task) => {
+        seen.push(task);
+        return { output: 'old review with finding 2', filesModified: [], status: 'success', metadata: {} };
+      },
+    })]);
+    const runId = await dispatch(h);
+    await h.runStateStore.appendPrompt(runId, { userPrompt: 'intervening turn' });
+    await h.runStateStore.markTerminal(runId, {
+      status: lastTurn === 'error' || lastTurn === 'cancelled' ? lastTurn : 'success',
+      summary: lastTurn === 'empty' ? '' : 'non-review diagnostic', filesChanged: [],
+    });
+    if (lastTurn === 'missing-completion') {
+      await h.runStateStore.update(runId, (state) => ({
+        ...state, prompts: state.prompts.map((prompt, index) => index === 1 ? { ...prompt, completedAt: undefined } : prompt),
+      }));
+    }
+    const next = await continueRunToolHandler(continueRunInputSchema.parse({ run_id: runId, prompt: 'Expand finding 2.' }), extra, depsFor(h));
+    expect(next.isError).toBeUndefined();
+    await waitFor(() => seen.length === 2 && h.runStateStore.read(runId)?.status === 'success');
+    expect(seen[1].context.repoContext?.previousResponse).toEqual({
+      kind: 'omitted', reason: lastTurn === 'error' ? 'previous_turn_failed'
+        : lastTurn === 'cancelled' ? 'previous_turn_cancelled' : 'previous_response_missing',
+    });
+    expect(JSON.stringify(seen[1].context.repoContext)).not.toContain('old review with finding 2');
+    expect(JSON.stringify(seen[1].context.repoContext)).not.toContain('non-review diagnostic');
+    expect(h.runStateStore.read(runId)?.warnings).toEqual(expect.arrayContaining([
+      expect.stringContaining('context_previous_response_omitted'),
+    ]));
+  });
+
+  it('withholds prior output when remote opt-in is removed between turns', async () => {
+    vi.stubEnv('CREW_OPENAI_ALLOW_REMOTE_CONTEXT', '1');
+    const seen: Task[] = [];
+    const h = harness([textAdapter({
+      unmetered: false,
+      execute: async (task) => {
+        seen.push(task);
+        return { output: `private review ${seen.length}`, filesModified: [], status: 'success', metadata: {} };
+      },
+    })]);
+    const runId = await dispatch(h);
+    vi.stubEnv('CREW_OPENAI_ALLOW_REMOTE_CONTEXT', '');
+    const next = await continueRunToolHandler(continueRunInputSchema.parse({ run_id: runId, prompt: 'Expand finding 2.' }), extra, depsFor(h));
+    expect(next.isError).toBeUndefined();
+    await waitFor(() => seen.length === 2 && h.runStateStore.read(runId)?.status === 'success');
+    expect(seen[1].context.repoContext?.previousResponse).toEqual({ kind: 'omitted', reason: 'remote_context_disabled' });
+    expect(JSON.stringify(seen[1])).not.toContain('private review 1');
+    vi.stubEnv('CREW_OPENAI_ALLOW_REMOTE_CONTEXT', '1');
+    const allowed = await continueRunToolHandler(continueRunInputSchema.parse({ run_id: runId, prompt: 'Now clarify the last response.' }), extra, depsFor(h));
+    expect(allowed.isError).toBeUndefined();
+    await waitFor(() => seen.length === 3 && h.runStateStore.read(runId)?.status === 'success');
+    expect(seen[2].context.repoContext?.previousResponse).toMatchObject({ kind: 'response', turn: 2, text: 'private review 2' });
+  });
+
+  it.each(['write', 'ephemeral_review', 'workspace', 'unknown', 'incapable', 'native-resume'] as const)('does not inject prior output for %s continuations', async (excluded) => {
+    const seen: Task[] = [];
+    const h = harness([textAdapter({
+      ...(excluded === 'workspace' || excluded === 'unknown' ? { repoContextMode: excluded } : {}),
+      ...(excluded === 'incapable' ? { acceptsRepoContext: false } : {}),
+      ...(excluded === 'native-resume' ? { supportsResume: true } : {}),
+      ...(excluded === 'ephemeral_review' ? { reviewDispatchMode: 'ephemeral-worktree' as const } : {}),
+      execute: async (task) => {
+        seen.push(task);
+        return { output: 'review from previous turn', filesModified: [], status: 'success', sessionId: 'provider-session', metadata: {} };
+      },
+    })]);
+    const initial = await runAgentToolHandler({
+      agent_id: 'text-worker', prompt: 'review',
+      run_mode: excluded === 'write' || excluded === 'ephemeral_review' ? excluded : 'read_only',
+    }, extra, depsFor(h));
+    expect(initial.isError).toBeUndefined();
+    const runId = initial.structuredContent?.run_id as string;
+    await waitFor(() => seen.length === 1 && h.runStateStore.read(runId)?.status === 'success');
+    const next = await continueRunToolHandler(continueRunInputSchema.parse({ run_id: runId, prompt: 'follow up' }), extra, depsFor(h));
+    expect(next.isError).toBeUndefined();
+    await waitFor(() => seen.length === 2 && h.runStateStore.read(runId)?.status === 'success');
+    expect(seen[1].context.repoContext?.previousResponse).toBeUndefined();
+    if (excluded === 'native-resume') expect(seen[1].constraints?.resumeSessionId).toBe('provider-session');
+  });
+});

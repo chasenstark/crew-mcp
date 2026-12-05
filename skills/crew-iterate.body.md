@@ -423,18 +423,25 @@ receive supplied text without checkout tools. When
 `list_agents.accepts_context_files` is true, pass explicit `context_files`
 on each dispatch, continuation, or panel reviewer to attach relative paths
 from its actual working directory. Otherwise supply the necessary excerpts.
-Restate the task and resend selections on continuation; prior model responses
-and selections are not inherited. Capable supplied-text agents in `read_only`
+Restate the task and resend selections on continuation. Stateless capable
+read-only continuations also receive the immediate prior response, bounded to
+16 KiB and the shared budget, with source turn, success/partial status and
+completeness. Errors, cancellations and missing responses are omitted without
+an older fallback. This is not full conversation history; refreshed source may
+invalidate prior findings. Restate omitted references or start a fresh run for
+no prior-response context. Capable supplied-text agents in `read_only`
 mode also receive a bounded automatic diff: host roots compare with current
 `HEAD`; known Crew implementer worktrees compare with their recorded starting
 commit, including committed work. Continuations refresh contents against that
 same run baseline. A clean host feature branch has no working-tree diff; no
 branch base is guessed. Write and disposable-review modes do not auto-collect.
-Named files take priority over patches within a shared budget. `unknown` means the configured
+Named files take priority, then prior-response text, then patches within a
+shared budget. `unknown` means the configured
 command's capabilities need verification. Relay
 `repo_context.supplied_text_only` warnings and never count a supplied-text
 answer as an independent checkout review.
-Relay `context_truncated`, `context_file_omitted`, `context_diff_incomplete`, and
+Relay `context_truncated`, `context_file_omitted`, `context_diff_incomplete`,
+`context_previous_response_truncated`, `context_previous_response_omitted`, and
 `context_egress_skipped` warnings. Check the baseline and omissions: a missing
 baseline or scan limit is not an empty diff. Omitted files were not reviewed;
 even a complete attachment cannot

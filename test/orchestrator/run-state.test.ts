@@ -353,7 +353,59 @@ describe('RunStateStore', () => {
 
     expect(firstResult.turnNumber).toBe(2);
     expect(secondResult.turnNumber).toBe(3);
+    expect(firstResult.previousResponseSource).toEqual({ kind: 'response', runId: 'r-serial', turn: 1, status: 'success', text: 'first' });
+    expect(secondResult.previousResponseSource).toEqual({ kind: 'response', runId: 'r-serial', turn: 2, status: 'success', text: 'second' });
     expect(store.read('r-serial')?.prompts.map((p) => p.turn)).toEqual([1, 2, 3]);
+  });
+
+  it('captures the immediate partial response after a store restart without changing durable output', async () => {
+    await createRun({ runId: 'r-partial', agentId: 'a', worktreePath: '/x', initialPrompt: 'review' });
+    const summary = 'Finding 2: '.repeat(5000);
+    await store.markTerminal('r-partial', { status: 'partial', summary, filesChanged: [] });
+    const restarted = new RunStateStore({ crewHome, repoRoot });
+    const result = await restarted.appendPrompt('r-partial', { userPrompt: 'Expand finding 2' });
+    expect(result.previousResponseSource).toEqual({ kind: 'response', runId: 'r-partial', turn: 1, status: 'partial', text: summary });
+    expect(result.state.prompts[0].summary).toBe(summary);
+    expect(result.state).not.toHaveProperty('previousResponseSource');
+  });
+
+  it.each(['error', 'cancelled'] as const)('never substitutes older successful output after an immediate %s turn', async (status) => {
+    await createRun({ runId: 'r-unavailable', agentId: 'a', worktreePath: '/x', initialPrompt: 'review' });
+    await store.markTerminal('r-unavailable', { status: 'success', summary: 'old review', filesChanged: [] });
+    await store.appendPrompt('r-unavailable', { userPrompt: 'again' });
+    await store.markTerminal('r-unavailable', { status, summary: 'coordinator diagnostic', filesChanged: [] });
+    const result = await store.appendPrompt('r-unavailable', { userPrompt: 'expand finding 2' });
+    expect(result.previousResponseSource).toEqual({
+      kind: 'unavailable', reason: status === 'error' ? 'previous_turn_failed' : 'previous_turn_cancelled',
+    });
+  });
+
+  it.each([
+    ['empty', { summary: '' }, 'previous_response_missing'],
+    ['blank', { summary: ' \n\t' }, 'previous_response_missing'],
+    ['missing summary', { summary: undefined }, 'previous_response_missing'],
+    ['missing completion', { completedAt: undefined }, 'previous_response_missing'],
+    ['bad completion', { completedAt: 'not a date' }, 'invalid_previous_response'],
+    ['bad turn', { turn: 0 }, 'invalid_previous_response'],
+    ['mismatched turn', { turn: 2 }, 'invalid_previous_response'],
+    ['noninteger turn', { turn: 1.5 }, 'invalid_previous_response'],
+    ['nontext summary', { summary: 42 }, 'invalid_previous_response'],
+  ] as const)('omits %s prior response records', async (_name, overrides, reason) => {
+    await createRun({ runId: 'r-invalid', agentId: 'a', worktreePath: '/x', initialPrompt: 'review' });
+    await store.markTerminal('r-invalid', { status: 'success', summary: 'review output', filesChanged: [] });
+    await store.update('r-invalid', (state) => ({
+      ...state, prompts: state.prompts.map((prompt) => ({ ...prompt, ...overrides })),
+    } as RunStateV1));
+    const result = await store.appendPrompt('r-invalid', { userPrompt: 'follow up' });
+    expect(result.previousResponseSource).toEqual({ kind: 'unavailable', reason });
+  });
+
+  it('refuses inconsistent prior run identity rather than forwarding a tampered source label', async () => {
+    await createRun({ runId: 'r-identity', agentId: 'a', worktreePath: '/x', initialPrompt: 'review' });
+    await store.markTerminal('r-identity', { status: 'success', summary: 'review output', filesChanged: [] });
+    await store.update('r-identity', (state) => ({ ...state, runId: 'different-run' }));
+    const result = await store.appendPrompt('r-identity', { userPrompt: 'follow up' });
+    expect(result.previousResponseSource).toEqual({ kind: 'unavailable', reason: 'invalid_previous_response' });
   });
 
   it('appendPrompt() clears a prior-turn lastError so a recovered run reports success cleanly', async () => {

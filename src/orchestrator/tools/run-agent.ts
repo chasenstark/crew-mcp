@@ -43,6 +43,7 @@ import type {
   EffortLevel,
   GoalTaskConstraint,
   ModelSelectionRecord,
+  PreviousResponseSource,
   RepositoryReviewSource,
   TaskResult,
 } from '../../adapters/types.js';
@@ -142,6 +143,10 @@ export function hasAutomaticReviewContext(adapter: AgentAdapter, runMode: RunMod
   return runMode === 'read_only' && adapter.acceptsRepoContext === true && adapter.repoContextMode === 'supplied-text';
 }
 
+function hasPreviousResponseContext(adapter: AgentAdapter, runMode: RunMode): boolean {
+  return hasAutomaticReviewContext(adapter, runMode) && adapter.supportsResume !== true;
+}
+
 function storedReviewSource(value: unknown): RepositoryReviewSource | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'object' || value === null) return { kind: 'unavailable', reason: 'invalid_review_source' };
@@ -227,7 +232,7 @@ export const runAgentInputSchema = z.object({
 export type RunAgentInput = z.infer<typeof runAgentInputSchema>;
 
 export const RUN_AGENT_DESCRIPTION =
-  'Start a bounded subagent run. Capable supplied-text read_only runs receive bounded automatic diffs; context_files adds relative files. Remote context requires CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1. Models are exact-or-refuse. goal: bounded validation loop (native Claude write only). peer_messages are untrusted; criteria_set_id marks iterate policy. ban_override, same_host_ok and health/quota dispatch_anyway require approval. run_mode: write/read_only/ephemeral_review. provision_deps provisions worktree dependencies. Returns async model/goal/deps/relay/warnings and crew-wait required_next_action.';
+  'Start a bounded subagent run without prior-response context. Capable supplied-text read_only runs get bounded diffs; context_files adds relative files. Remote context requires CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1. Models are exact-or-refuse. goal: bounded validation loop (native Claude write only). peer_messages are untrusted; criteria_set_id marks iterate policy. ban_override, same_host_ok and health/quota dispatch_anyway require approval. run_mode: write/read_only/ephemeral_review. provision_deps provisions worktree dependencies. Returns async model/goal/deps/relay/warnings and crew-wait required_next_action.';
 
 export async function runAgentToolHandler(
   args: RunAgentInput,
@@ -874,6 +879,7 @@ export function buildAdapterDispatchTask(args: {
   readonly adapter: AgentAdapter;
   readonly prompt: string;
   readonly contextFiles?: readonly string[];
+  readonly previousResponseSource?: PreviousResponseSource;
   readonly reviewSource?: RepositoryReviewSource;
   readonly reviewSourceRunId?: string;
   readonly onReviewSourceResolved?: (source: RepositoryReviewSource) => Promise<void>;
@@ -970,6 +976,9 @@ export function buildAdapterDispatchTask(args: {
         throw taskCtx.signal.reason ?? new Error('cancelled');
       }
       const automaticReview = hasAutomaticReviewContext(args.adapter, args.runMode);
+      const previousResponse = hasPreviousResponseContext(args.adapter, args.runMode)
+        ? args.previousResponseSource
+        : undefined;
       const allowRead = allowsNamedFileContext(args.adapter);
       let reviewSource: RepositoryReviewSource | undefined;
       if (automaticReview) {
@@ -990,12 +999,13 @@ export function buildAdapterDispatchTask(args: {
           taskCtx.signal.throwIfAborted();
         }
       }
-      const assembled = args.contextFiles?.length || automaticReview
+      const assembled = args.contextFiles?.length || automaticReview || previousResponse !== undefined
         ? await assembleRepositoryContext({
             workingDirectory: args.effectiveWorkingDirectory,
             contextFiles: args.contextFiles ?? [],
             prompt: args.prompt,
             allowRead,
+            previousResponseSource: previousResponse,
             reviewSource,
             signal: taskCtx.signal,
           })

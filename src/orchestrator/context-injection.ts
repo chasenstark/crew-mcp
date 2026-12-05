@@ -1,11 +1,16 @@
 import { constants, type Stats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, win32 } from 'node:path';
-import type { RepositoryFileContext, RepositoryReviewSource } from '../adapters/types.js';
+import type {
+  PreviousResponseContext,
+  PreviousResponseSource,
+  RepositoryFileContext,
+  RepositoryReviewSource,
+} from '../adapters/types.js';
 import { collectAutomaticDiff, DEFAULT_AUTOMATIC_DIFF_CAPS, type AutomaticDiffCaps } from './automatic-diff.js';
 
 export const CONTEXT_EGRESS_SKIPPED_WARNING =
-  'context_egress_skipped: Repository context was not read or sent because this endpoint is remote. '
+  'context_egress_skipped: Repository or prior-response context was withheld because this endpoint is remote. '
   + 'Set CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1 to opt in, or use a loopback endpoint.';
 
 export interface NamedFileContextCaps {
@@ -23,6 +28,9 @@ export const DEFAULT_NAMED_FILE_CONTEXT_CAPS: NamedFileContextCaps = {
   outputReserveTokens: 4096,
   framingReserveTokens: 1024,
 };
+
+export const MAX_PREVIOUS_RESPONSE_BYTES = 16 * 1024;
+const AUTOMATIC_CONTEXT_METADATA_RESERVE_TOKENS = 256;
 
 type FileEntry = RepositoryFileContext['files'][number];
 type Omission = RepositoryFileContext['omissions'][number];
@@ -162,7 +170,7 @@ async function readNamedFile(
   }
 }
 
-/** Assemble only explicitly requested files; never infer or collect a diff. */
+/** Per-call evidence selections; prior output is supplied only by continuation. */
 export interface RepositoryContextInput {
   readonly workingDirectory: string;
   readonly contextFiles: readonly string[];
@@ -172,9 +180,11 @@ export interface RepositoryContextInput {
   readonly caps?: Partial<NamedFileContextCaps>;
   readonly reviewSource?: RepositoryReviewSource;
   readonly diffCaps?: Partial<AutomaticDiffCaps>;
+  readonly previousResponseSource?: PreviousResponseSource;
 }
 
-export async function assembleNamedFileContext(input: Omit<RepositoryContextInput, 'reviewSource' | 'diffCaps'>): Promise<{ context: RepositoryFileContext; warnings: string[] }> {
+/** Assemble only explicitly requested files; never infer a diff or prior turn. */
+export async function assembleNamedFileContext(input: Omit<RepositoryContextInput, 'reviewSource' | 'diffCaps' | 'previousResponseSource'>): Promise<{ context: RepositoryFileContext; warnings: string[] }> {
   return assembleNamedFiles(input);
 }
 
@@ -255,20 +265,113 @@ async function assembleNamedFiles(input: RepositoryContextInput, onRead?: (bytes
   return { context: { files, omissions }, warnings };
 }
 
-/** Named files have priority; automatic changes share their byte/token budget. */
+function previousResponseOmitted(reason: string): { context: PreviousResponseContext; warnings: string[] } {
+  return {
+    context: { kind: 'omitted', reason },
+    warnings: [
+      `context_previous_response_omitted: The immediately preceding response was not included (${reason}). Restate any findings needed for this follow-up.`,
+      ...(reason === 'remote_context_disabled' ? [CONTEXT_EGRESS_SKIPPED_WARNING] : []),
+    ],
+  };
+}
+
+/** Bound work and allocation before serializing a possibly very large result. */
+function utf8Prefix(text: string, maxBytes: number): string {
+  const parts: string[] = [];
+  let bytes = 0;
+  for (const character of text) {
+    bytes += Buffer.byteLength(character, 'utf8');
+    if (bytes > maxBytes) break;
+    parts.push(character);
+  }
+  return parts.join('');
+}
+
+function scalarPrefix(text: string, length: number): string {
+  // Binary search operates on UTF-16 indices; never cut a surrogate pair.
+  if (length > 0 && length < text.length
+    && /[\uD800-\uDBFF]/.test(text[length - 1]) && /[\uDC00-\uDFFF]/.test(text[length])) {
+    length -= 1;
+  }
+  return text.slice(0, length);
+}
+
+function assemblePreviousResponse(args: {
+  source: PreviousResponseSource;
+  allowRead: boolean;
+  maxBytes: number;
+  fits: (previousResponse: PreviousResponseContext) => boolean;
+}): { context: PreviousResponseContext; warnings: string[] } {
+  // Do not inspect source fields before the live egress gate. Even identifiers
+  // and failure details must not leak from a prior local-only turn.
+  if (!args.allowRead) return previousResponseOmitted('remote_context_disabled');
+  const source = args.source;
+  if (!source || typeof source !== 'object') return previousResponseOmitted('invalid_previous_response');
+  if (source.kind === 'unavailable') {
+    const allowedReasons = new Set([
+      'previous_turn_failed', 'previous_turn_cancelled', 'previous_response_missing', 'invalid_previous_response',
+    ]);
+    return previousResponseOmitted(allowedReasons.has(source.reason) ? source.reason : 'invalid_previous_response');
+  }
+  if (source.kind !== 'response' || typeof source.runId !== 'string' || !source.runId.trim()
+    || source.runId.length > 256 || !Number.isSafeInteger(source.turn) || source.turn < 1
+    || (source.status !== 'success' && source.status !== 'partial') || typeof source.text !== 'string'
+    || !/\S/.test(source.text)) {
+    return previousResponseOmitted('invalid_previous_response');
+  }
+  const bounded = utf8Prefix(source.text, Math.min(MAX_PREVIOUS_RESPONSE_BYTES, args.maxBytes));
+  if (!bounded.trim()) return previousResponseOmitted('budget_exhausted');
+  const candidate = (text: string): PreviousResponseContext => ({
+    kind: 'response', runId: source.runId, turn: source.turn, status: source.status,
+    text, complete: text.length === source.text.length,
+  });
+  let text = bounded;
+  if (!args.fits(candidate(text))) {
+    let low = 0;
+    let high = bounded.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (args.fits(candidate(scalarPrefix(bounded, middle)))) low = middle;
+      else high = middle - 1;
+    }
+    text = scalarPrefix(bounded, low);
+  }
+  if (!text.trim()) return previousResponseOmitted('budget_exhausted');
+  return {
+    context: candidate(text),
+    warnings: text.length === source.text.length ? [] : [
+      'context_previous_response_truncated: Only a verbatim prefix of the immediately preceding response fits Crew\'s context budget. Omitted findings cannot be assumed available; restate them when needed.',
+    ],
+  };
+}
+
+/** Named files, then prior response, then automatic changes share one budget. */
 export async function assembleRepositoryContext(input: RepositoryContextInput): Promise<{ context: RepositoryFileContext; warnings: string[] }> {
   let namedReadBytes = 0;
   const caps = resolveCaps(input.caps);
-  // Preserve room for the baseline and a collapsed omission marker, even when
-  // named files consume the available attachment budget. As for named files,
-  // an already-oversized caller prompt still receives a bounded disclosure.
-  const named = await assembleNamedFiles(input.reviewSource ? {
-    ...input, caps: { ...caps, framingReserveTokens: caps.framingReserveTokens + 256 },
+  // Preserve room for each requested component's bounded omission metadata.
+  // As for named files, a caller prompt already over budget still receives a
+  // small disclosure rather than a falsely complete empty attachment.
+  const metadataReserve = AUTOMATIC_CONTEXT_METADATA_RESERVE_TOKENS
+    * (Number(input.reviewSource !== undefined) + Number(input.previousResponseSource !== undefined));
+  const named = await assembleNamedFiles(metadataReserve ? {
+    ...input, caps: { ...caps, framingReserveTokens: caps.framingReserveTokens + metadataReserve },
   } : input, (bytes) => { namedReadBytes += bytes; });
-  if (!input.reviewSource) return named;
   const tokenBudget = caps.maxRequestTokens - caps.outputReserveTokens - caps.framingReserveTokens
     - estimatedTokens(input.prompt);
   const namedBytes = named.context.files.reduce((total, file) => total + Buffer.byteLength(file.content), 0);
+  input.signal?.throwIfAborted();
+  const previous = input.previousResponseSource !== undefined ? assemblePreviousResponse({
+    source: input.previousResponseSource,
+    allowRead: input.allowRead,
+    maxBytes: Math.max(0, caps.maxContextBytes - namedBytes),
+    fits: (previousResponse) => estimatedTokens(JSON.stringify({ ...named.context, previousResponse }))
+      <= tokenBudget - (input.reviewSource ? AUTOMATIC_CONTEXT_METADATA_RESERVE_TOKENS : 0),
+  }) : undefined;
+  const context = previous ? { ...named.context, previousResponse: previous.context } : named.context;
+  const warnings = [...new Set([...named.warnings, ...(previous?.warnings ?? [])])];
+  if (!input.reviewSource) return { context, warnings };
+  const previousBytes = previous?.context.kind === 'response' ? Buffer.byteLength(previous.context.text, 'utf8') : 0;
   const automatic = await collectAutomaticDiff({
     workingDirectory: input.workingDirectory,
     reviewSource: input.reviewSource,
@@ -279,13 +382,14 @@ export async function assembleRepositoryContext(input: RepositoryContextInput): 
       maxScanBytes: Math.max(0, (input.diffCaps?.maxScanBytes ?? DEFAULT_AUTOMATIC_DIFF_CAPS.maxScanBytes) - namedReadBytes),
     },
     maxFileBytes: caps.maxFileBytes,
-    maxPatchBytes: Math.max(0, caps.maxContextBytes - namedBytes),
-    fits: (diff) => estimatedTokens(JSON.stringify({ ...named.context, diff })) <= tokenBudget,
+    maxPatchBytes: Math.max(0, caps.maxContextBytes - namedBytes - previousBytes),
+    fits: (diff) => estimatedTokens(JSON.stringify({ ...context, diff })) <= tokenBudget,
     pathReason,
     readFile: readNamedFile,
   });
   return {
-    context: { ...named.context, diff: automatic.diff },
-    warnings: [...new Set([...named.warnings, ...automatic.warnings])],
+    context: { ...context, diff: automatic.diff },
+    warnings: [...new Set([...warnings, ...automatic.warnings.map((warning) =>
+      warning.startsWith('context_egress_skipped:') ? CONTEXT_EGRESS_SKIPPED_WARNING : warning)])],
   };
 }

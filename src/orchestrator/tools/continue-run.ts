@@ -108,7 +108,7 @@ export const continueRunInputSchema = z.object({
 export type ContinueRunInput = z.infer<typeof continueRunInputSchema>;
 
 export const CONTINUE_RUN_DESCRIPTION =
-  'Continue with prompt, peer_messages or per-call context_files. Capable supplied-text read_only runs refresh bounded diffs using their original review source. Remote context requires CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1; restate intent for stateless agents. goal_policy: clear (default), inherit or replace; budgets cannot grow. Models are exact-or-refuse or inherited. Criteria/caps are rechecked. ban_override, same_host_ok, cap_override and health/quota dispatch_anyway require approval. effort may override defaults; run_mode stays sticky, ephemeral_review frozen. Returns async model/goal/relay/warnings and crew-wait required_next_action.';
+  'Continue with prompt, peer_messages or per-call context_files. Stateless supplied-text read_only runs get bounded prior-response context and fresh diffs, not full resume. Remote context requires CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1. goal_policy: clear (default), inherit or replace; budgets cannot grow. Models are exact-or-refuse or inherited. Criteria/caps are rechecked. ban_override, same_host_ok, cap_override and health/quota dispatch_anyway require approval. effort may override defaults; run_mode stays sticky, ephemeral_review frozen. Returns async model/goal/relay/warnings and crew-wait required_next_action.';
 
 export async function continueRunToolHandler(
   args: ContinueRunInput,
@@ -433,6 +433,7 @@ export async function continueRunToolHandler(
     adapter,
     prompt: appendWorkerFooterForAdapter(composedPrompt, adapter),
     contextFiles: args.context_files,
+    previousResponseSource: appendResult.previousResponseSource,
     reviewSource: state.repositoryReviewSource,
     onReviewSourceResolved: async (source) => {
       if (source.kind === 'unavailable') return;

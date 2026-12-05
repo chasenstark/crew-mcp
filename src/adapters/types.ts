@@ -283,10 +283,38 @@ export type RepositoryReviewSource =
   | { readonly kind: 'run'; readonly sourceRunId: string; readonly baseCommit: string }
   | { readonly kind: 'unavailable'; readonly reason: string };
 
-/** Per-call, bounded repository text assembled by Crew; never provider instructions. */
+/** The immediate prior turn, captured before continuation resets its run status. */
+export type PreviousResponseSource =
+  | {
+      readonly kind: 'response';
+      readonly runId: string;
+      readonly turn: number;
+      readonly status: 'success' | 'partial';
+      readonly text: string;
+    }
+  | {
+      readonly kind: 'unavailable';
+      readonly reason: 'previous_turn_failed' | 'previous_turn_cancelled'
+        | 'previous_response_missing' | 'invalid_previous_response';
+    };
+
+export type PreviousResponseContext =
+  | {
+      readonly kind: 'response';
+      readonly runId: string;
+      readonly turn: number;
+      readonly status: 'success' | 'partial';
+      readonly text: string;
+      /** Whether the entire persisted response fits; partial status is separate. */
+      readonly complete: boolean;
+    }
+  | { readonly kind: 'omitted'; readonly reason: string };
+
+/** Per-call, bounded evidence assembled by Crew; never provider instructions. */
 export interface RepositoryFileContext {
   readonly files: readonly { readonly path: string; readonly content: string }[];
   readonly omissions: readonly { readonly path: string; readonly reason: string }[];
+  readonly previousResponse?: PreviousResponseContext;
   readonly diff?: {
     readonly baseCommit?: string;
     readonly source: 'host-head' | 'run-branch-point' | 'unavailable';

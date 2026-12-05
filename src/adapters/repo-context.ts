@@ -7,7 +7,7 @@ export function repoContextWarnings(
   if (resolveRepoContextMode(adapter) !== 'supplied-text') return [];
   if (adapter.acceptsRepoContext === true) {
     return [
-      `repo_context.supplied_text_only: Agent "${adapter.name}" receives supplied text and cannot inspect or edit checkout files. Read-only runs receive bounded automatic review context when allowed; inspect omission warnings and attach context_files for additional files, including on continuation. This is not a complete-workspace or conversational-resume guarantee.`,
+      `repo_context.supplied_text_only: Agent "${adapter.name}" receives supplied text and cannot inspect or edit checkout files. Read-only runs receive bounded automatic review context when allowed; inspect omission warnings and attach context_files for additional files, including on continuation. Stateless read-only continuations also receive bounded prior-response context when available; inspect truncation and omission warnings. This is not a complete-workspace or conversational-resume guarantee.`,
     ];
   }
   return [

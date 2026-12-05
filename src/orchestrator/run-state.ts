@@ -46,6 +46,7 @@ import { warnOnce } from '../utils/warn-once.js';
 import type {
   GoalExecutionResult,
   ModelSelectionRecord,
+  PreviousResponseSource,
   RepositoryReviewSource,
   TaskFailure,
 } from '../adapters/types.js';
@@ -444,9 +445,34 @@ export interface AppendPromptOptions {
 export interface AppendPromptResult {
   readonly state: RunStateV1;
   readonly turnNumber: number;
+  /** Immediate prior terminal turn, captured under the append state lock. */
+  readonly previousResponseSource: PreviousResponseSource;
   readonly renderedPeerMessages: readonly PeerMessageRendered[];
   readonly composedPrompt: string;
   readonly warnings: readonly string[];
+}
+
+function previousResponseSource(state: RunStateV1, runId: string): PreviousResponseSource {
+  // Failed/cancelled summaries are coordinator diagnostics, not model findings.
+  // Never search older turns: they have no persisted per-turn terminal status.
+  if (state.status === 'error') return { kind: 'unavailable', reason: 'previous_turn_failed' };
+  if (state.status === 'cancelled') return { kind: 'unavailable', reason: 'previous_turn_cancelled' };
+  if (state.status !== 'success' && state.status !== 'partial') {
+    return { kind: 'unavailable', reason: 'invalid_previous_response' };
+  }
+  const prior = state.prompts.at(-1);
+  if (!prior || prior.completedAt === undefined || prior.summary === undefined
+    || (typeof prior.summary === 'string' && prior.summary.trim().length === 0)) {
+    return { kind: 'unavailable', reason: 'previous_response_missing' };
+  }
+  if (typeof state.runId !== 'string' || !state.runId.trim() || state.runId.length > 256
+    || state.runId !== runId || !Number.isSafeInteger(prior.turn) || prior.turn < 1
+    || prior.turn !== state.prompts.length
+    || typeof prior.completedAt !== 'string' || !Number.isFinite(Date.parse(prior.completedAt))
+    || typeof prior.summary !== 'string') {
+    return { kind: 'unavailable', reason: 'invalid_previous_response' };
+  }
+  return { kind: 'response', runId, turn: prior.turn, status: state.status, text: prior.summary };
 }
 
 export interface FilteredEventsTail {
@@ -750,6 +776,7 @@ export class RunStateStore {
         throw new Error(`peer_messages.run_terminal: ${runId} status=${fresh.status}`);
       }
 
+      const priorResponse = previousResponseSource(fresh, runId);
       const turnNumber = fresh.prompts.length + 1;
       const now = new Date().toISOString();
       const pipelineResult = runPeerMessagesPipeline(options.peerMessagesInput ?? [], {
@@ -809,6 +836,7 @@ export class RunStateStore {
       return {
         state: nextState,
         turnNumber,
+        previousResponseSource: priorResponse,
         renderedPeerMessages: renderedMessages,
         composedPrompt,
         warnings: [...pipelineResult.warnings, ...capWarnings],

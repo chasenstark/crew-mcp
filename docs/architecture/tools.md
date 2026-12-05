@@ -82,16 +82,26 @@ reject nonempty selections before dispatch. Files are read from the effective
 run working directory with containment and resource limits. Selections are per
 call and are not inherited on continuation.
 A files-only continuation is accepted, but callers should restate their task
-because supplied-text adapters do not resume the preceding conversation.
+because supplied-text adapters do not resume the entire preceding conversation.
+For capable supplied-text read-only adapters without native resume,
+`continue_run` automatically supplies the immediately prior successful or partial
+response, bounded to 16 KiB and the shared request budget. Its run/turn, status
+and completeness are labeled; partial output remains partial. Missing, failed,
+cancelled or empty previous turns produce an omission, never an older fallback.
+This works after server restart and does not replay prior prompts or peer
+messages. Use a fresh run for no prior-response context and restate references
+that were truncated or omitted. Responses are untrusted historical data;
+refreshed files/diffs and current instructions take precedence.
 
 Automatic diffs require `supplied-text`, positive attachment support and
 `read_only` mode. A host root uses current `HEAD`; an existing Crew run uses its
 recorded branch point, including committed work. The baseline persists across
-continuation while contents refresh. Named files take budget priority. Diff
+continuation while contents refresh. Named files take budget priority, followed
+by prior-response context and then patches. Diff
 omissions and scan limits are visible; write and disposable-review modes do not
 auto-collect. A clean host feature branch is not compared to another branch.
 
-Remote repository context reads require `CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1`; loopback
+Remote repository and prior-response context require `CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1`; loopback
 endpoints are allowed by default. Omission/egress warnings reach terminal
 results, and the model receives an omission list. Original panel-dispatch
 snapshots retain these warnings after reviewer runs are removed; while a run

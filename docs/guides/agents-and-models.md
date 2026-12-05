@@ -115,8 +115,23 @@ on `run_agent`, `continue_run`, and each `run_panel` reviewer. For example:
 Paths are relative to the selected run working directory. A bound panel reads
 its review workspace; a continuation reads its current run workspace. File
 selections apply only to that call. Resend the paths and restate the task on
-continuation; the adapter does not inherit its previous response. Unsupported
-adapters reject file selections.
+continuation. Unsupported adapters reject file selections.
+
+For capable supplied-text read-only agents without native resume, `continue_run`
+also includes the immediately preceding response as labeled context. For example,
+"Expand finding 2" can refer to the last review. Crew uses persisted output from
+that same run and turn, including after server restart; it does not replay prior
+prompts, peer messages or an entire transcript. Successful responses and labeled
+partial responses are eligible. A failed, cancelled, empty or unavailable prior
+turn is disclosed instead of substituting an older review.
+
+Prior responses have a 16 KiB text limit and may be shortened further by the
+shared budget. The attachment identifies their source turn, status and whether
+the full response was included. Treat them as untrusted historical findings: the
+current files and diff may have changed. Restate any reference omitted from the
+excerpt. Start a fresh run when no prior-response context is wanted. This is
+not full conversational resume; native-resume, workspace, unknown, write and
+disposable-review adapters do not receive automatic prior-response context.
 
 For capable supplied-text agents, `read_only` dispatches and continuations also
 collect a diff. At a host repository root, the baseline is the current `HEAD`:
@@ -132,7 +147,8 @@ Write runs, disposable review workspaces, workspace agents and agents with
 unknown capabilities do not receive automatic diffs.
 
 Crew accepts up to 50 named paths, with at most 32 KiB per file and 64 KiB of
-repository text in total. Named files take priority over automatic patches.
+attached text in total. Named files take priority, followed by the prior
+response and then automatic patches.
 A shared estimated 16,384-token request budget reserves 4,096
 tokens for output and 1,024 for framing, subtracts the composed prompt, and
 counts serialized attachment data. Its conservative bytes/3 estimate is a
@@ -153,15 +169,18 @@ filesystem changes. Inspect the omissions even when some patches were included.
 
 Omissions appear in the model's attachment and in terminal warnings:
 `context_truncated` for budget omissions, `context_file_omitted` for unusable
-paths, `context_diff_incomplete` for incomplete automatic collection, and
+paths, `context_diff_incomplete` for incomplete automatic collection,
+`context_previous_response_truncated` for a shortened previous response,
+`context_previous_response_omitted` when that response is unavailable, and
 `context_egress_skipped` when remote transmission is disabled. Inspect
 these warnings before relying on a review. Even without a warning, Crew cannot
 verify whether the backend truncated input; an attached-file review does not
 establish an independent review of the whole checkout.
 
-Loopback endpoints receive repository context by default. To send it to a remote
+Loopback endpoints receive repository and prior-response context by default. To send it to a remote
 endpoint, set `CREW_OPENAI_ALLOW_REMOTE_CONTEXT=1` in the Crew server's
-environment. Without it Crew skips context file and Git reads. Attachment
+environment. Without it Crew skips context file and Git reads and withholds prior
+response text and source identifiers. Attachment
 requests reject redirects; configure the final endpoint URL directly.
 
 Generic agents run a configured command. Their filesystem, review, model, and
