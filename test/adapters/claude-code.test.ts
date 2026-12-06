@@ -161,6 +161,18 @@ describe('ClaudeCodeAdapter', () => {
       });
     });
 
+    it('resolves the stable sonnet/opus/haiku aliases without spawning claude --help', async () => {
+      mockExeca.mockClear();
+      for (const alias of ['sonnet', 'opus', 'haiku']) {
+        await expect(adapter.resolveModel(alias)).resolves.toMatchObject({
+          ok: true,
+          argument: alias,
+          validation: 'catalog',
+        });
+      }
+      expect(mockExeca).not.toHaveBeenCalled();
+    });
+
     it('does not cache a degraded alias catalog after a transient help failure', async () => {
       mockExeca
         .mockResolvedValueOnce({ stdout: '', stderr: 'temporary failure', exitCode: 1 } as never)

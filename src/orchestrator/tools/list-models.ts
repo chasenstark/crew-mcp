@@ -16,7 +16,7 @@ export const listModelsInputSchema = z.object({
 export type ListModelsInput = z.infer<typeof listModelsInputSchema>;
 
 export const LIST_MODELS_DESCRIPTION =
-  'List provider-native model choices for one configured agent. Accepts a canonical agent id or alias; refresh:true bypasses the in-process catalog cache. Returns exact model arguments, display names, provider ids, aliases, default markers, authority, source, and warnings. Unsupported adapters return a capability result; discovery failures never invent models.';
+  'List provider-native model choices for one configured agent. Accepts a canonical agent id or alias; refresh:true bypasses the catalog cache, which is shared across serve processes until the provider CLI binary changes. Returns exact model arguments, display names, provider ids, aliases, default markers, authority, source, and warnings. Unsupported adapters return a capability result; discovery failures never invent models.';
 
 export interface ListModelsOutput {
   readonly agent_id: string;

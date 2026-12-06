@@ -913,6 +913,12 @@ function extractFilePaths(text: string): string[] {
   return paths;
 }
 
+const CLAUDE_STABLE_ALIASES: readonly { readonly model: string; readonly displayName: string }[] = [
+  { model: 'sonnet', displayName: 'Claude Sonnet (latest alias)' },
+  { model: 'opus', displayName: 'Claude Opus (latest alias)' },
+  { model: 'haiku', displayName: 'Claude Haiku (latest alias)' },
+];
+
 export class ClaudeCodeAdapter implements AgentAdapter {
   readonly name = AgentId.CLAUDE_CODE;
   // Captain-facing shorthand. `mcp__crew__run_agent({ agent_id: "claude" })`
@@ -947,16 +953,18 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     supportsPauseForUserInput: false,
   };
   private readonly healthCheckCache = new HealthCheckCache();
-  private readonly versionHealthCheckCache = new HealthCheckCache();
-  private readonly modelCatalogCache = new ModelCatalogCache();
+  private readonly versionHealthCheckCache = new HealthCheckCache({
+    binary: 'claude',
+    persistKey: 'claude-code:version',
+  });
+  private readonly modelCatalogCache = new ModelCatalogCache({
+    binary: 'claude',
+    persistKey: 'claude-code',
+  });
 
   async listModels(options?: { refresh?: boolean }): Promise<AdapterModelCatalog> {
     return this.modelCatalogCache.get(options, async () => {
-      const aliases = [
-        { model: 'sonnet', displayName: 'Claude Sonnet (latest alias)' },
-        { model: 'opus', displayName: 'Claude Opus (latest alias)' },
-        { model: 'haiku', displayName: 'Claude Haiku (latest alias)' },
-      ];
+      const aliases: { model: string; displayName: string }[] = [...CLAUDE_STABLE_ALIASES];
       let warning: string | undefined;
       try {
         const result = await execa('claude', ['--help'], {
@@ -993,6 +1001,12 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   ): Promise<AdapterModelResolution> {
     if (/^claude-[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(requested)) {
       return { ok: true, argument: requested, displayName: requested, validation: 'syntax' };
+    }
+    // The three documented aliases are always in the catalog, so resolving
+    // them needs no `claude --help` spawn; only `fable` is discovered.
+    const alias = CLAUDE_STABLE_ALIASES.find((entry) => entry.model === requested);
+    if (alias) {
+      return { ok: true, argument: alias.model, displayName: alias.displayName, validation: 'catalog' };
     }
     let catalog = await this.listModels();
     let descriptor = findCatalogModel(catalog, requested);

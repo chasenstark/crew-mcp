@@ -66,8 +66,12 @@ mutation surface.
 
 `list_agents` is intentionally compact: it advertises whether an adapter uses
 `catalog`, `catalog-and-provider-id`, `provider-validated`, or `unsupported`
-model selection. Call `list_models` only when choices are needed. Provider
-catalogs are cached in-process; `refresh:true` bypasses the cache.
+model selection. Call `list_models` only when choices are needed. Claude, Codex
+and agy catalogs, like their `--version` health probes, are shared across serve
+processes under `CREW_HOME` for up to 24 hours, keyed on the installed CLI
+binary; an upgrade invalidates them. Other catalogs are cached in-process.
+`refresh:true` bypasses the cache, and a pinned model missing from a cached
+catalog triggers one refresh.
 
 `repo_context_mode` separately reports `workspace`, `supplied-text`, or
 `unknown`. Supplied-text agents receive the composed prompt and any explicitly

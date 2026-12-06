@@ -57,6 +57,26 @@ describe('detectJitNudges', () => {
     expect(warnings).toContainEqual(expect.stringContaining('orphan_recovery: run "orphan-run"'));
   });
 
+  it('sees a same-size in-place state rewrite immediately (no stale memo)', () => {
+    const fixture = makeFixture();
+    const base = {
+      runId: 'rewritten-run',
+      generationStartedAtMs: NOW_MS - 5 * MINUTE_MS,
+      completedAtMs: NOW_MS - 3 * MINUTE_MS,
+      runMode: 'write' as const,
+    };
+    const terminal = stateFixture({ ...base, status: 'success' });
+    writeState(fixture, terminal);
+    expect(detect(fixture, { clientKind: 'claude-code' }))
+      .toContainEqual(expect.stringContaining('orphan_recovery: run "rewritten-run"'));
+
+    const running = { ...terminal, status: 'running' as const };
+    expect(JSON.stringify(running).length).toBe(JSON.stringify(terminal).length);
+    writeState(fixture, running);
+    expect(detect(fixture, { clientKind: 'claude-code' }))
+      .not.toContainEqual(expect.stringContaining('orphan_recovery: run "rewritten-run"'));
+  });
+
   it('suppresses stale orphan and unsurfaced terminal warnings beyond the recency ceiling', () => {
     const fixture = makeFixture();
     writeState(fixture, stateFixture({

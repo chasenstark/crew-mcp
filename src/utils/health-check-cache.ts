@@ -1,8 +1,14 @@
 import type { HealthCheckOptions, HealthCheckResult } from '../adapters/types.js';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+
+import {
+  BINARY_IDENTITY_CACHE_TTL_MS,
+  binaryIdentityCacheEnabled,
+  resolveBinaryIdentity,
+} from './binary-identity.js';
+import { resolveCrewHome } from './crew-home.js';
 
 // Success TTL: probes are expensive (claude's is a real LLM round-trip) and
 // availability rarely flips outside a deliberate login/logout, so successes
@@ -14,11 +20,25 @@ const FAILURE_TTL_MS = 5_000;
 const CACHE_SCHEMA_VERSION = 1;
 
 export function healthCheckTtlMs(): number {
+  return healthCheckTtlOverrideMs() ?? DEFAULT_SUCCESS_TTL_MS;
+}
+
+/**
+ * Success TTL for probes keyed on the binary's identity (`--version`
+ * probes): the result is a function of the installed binary, so it can live
+ * until the binary changes, capped at 24h. CREW_HEALTHCHECK_TTL_MS still
+ * overrides (0 disables caching).
+ */
+export function binaryIdentityHealthCheckTtlMs(): number {
+  return healthCheckTtlOverrideMs() ?? BINARY_IDENTITY_CACHE_TTL_MS;
+}
+
+function healthCheckTtlOverrideMs(): number | undefined {
   const raw = process.env.CREW_HEALTHCHECK_TTL_MS;
-  if (raw === undefined || raw.trim() === '') return DEFAULT_SUCCESS_TTL_MS;
+  if (raw === undefined || raw.trim() === '') return undefined;
 
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SUCCESS_TTL_MS;
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
   return parsed;
 }
 
@@ -60,6 +80,17 @@ export function isHealthCheckCacheMissError(err: unknown): boolean {
     );
 }
 
+export interface HealthCheckCacheOptions {
+  /**
+   * Command whose resolved executable identity keys this cache. When set
+   * (and `CREW_PROBE_CACHE` is not `off`), results persist across serve
+   * processes under `persistKey` until the binary changes or 24h pass.
+   * Only use for probes whose result is a function of the binary itself.
+   */
+  readonly binary?: string;
+  readonly persistKey?: string;
+}
+
 export class HealthCheckCache {
   private cached?: {
     result: HealthCheckResult;
@@ -68,12 +99,20 @@ export class HealthCheckCache {
     cliVersion?: string;
   };
 
+  constructor(private readonly cacheOptions: HealthCheckCacheOptions = {}) {}
+
   async get(
     options: HealthCheckOptions | undefined,
     probe: () => Promise<HealthCheckResult>,
-    persistent?: PersistentHealthCheckCacheOptions,
+    explicitPersistent?: PersistentHealthCheckCacheOptions,
   ): Promise<HealthCheckResult> {
-    const successTtlMs = healthCheckTtlMs();
+    const identityPersistent = explicitPersistent === undefined
+      ? this.binaryIdentityPersistence()
+      : undefined;
+    const persistent = explicitPersistent ?? identityPersistent;
+    const successTtlMs = identityPersistent !== undefined
+      ? binaryIdentityHealthCheckTtlMs()
+      : healthCheckTtlMs();
     const now = Date.now();
 
     if (
@@ -134,12 +173,24 @@ export class HealthCheckCache {
 
     return result;
   }
+
+  private binaryIdentityPersistence(): PersistentHealthCheckCacheOptions | undefined {
+    const { binary, persistKey } = this.cacheOptions;
+    if (binary === undefined || persistKey === undefined || !binaryIdentityCacheEnabled()) {
+      return undefined;
+    }
+    const identity = resolveBinaryIdentity(binary);
+    return identity === undefined ? undefined : { cacheKey: persistKey, cliVersion: identity };
+  }
 }
 
 export function healthCheckCachePath(): string {
   return process.env.CREW_HEALTHCHECK_CACHE_PATH
-    ?? join(homedir(), '.crew', 'healthcheck-cache.json');
+    ?? join(resolveCrewHome(), 'healthcheck-cache.json');
 }
+
+/** Bound on persisted entries; old claude version keys used to accumulate forever. */
+const MAX_PERSISTED_ENTRIES = 64;
 
 async function readPersistentHealthCheck(
   cacheKey: string,
@@ -159,7 +210,23 @@ async function readPersistentHealthCheck(
   return entry;
 }
 
-async function writePersistentHealthCheck(
+/**
+ * Probes for different agents run in parallel within one serve process, and
+ * each rewrites the whole shared file. Chain the read-modify-write steps so a
+ * concurrent write cannot drop another agent's fresh entry.
+ */
+let persistentWriteChain: Promise<void> = Promise.resolve();
+
+function writePersistentHealthCheck(
+  cacheKey: string,
+  entry: PersistentHealthCheckCacheEntry,
+): Promise<void> {
+  const run = persistentWriteChain.then(() => writePersistentHealthCheckNow(cacheKey, entry));
+  persistentWriteChain = run.catch(() => undefined);
+  return run;
+}
+
+async function writePersistentHealthCheckNow(
   cacheKey: string,
   entry: PersistentHealthCheckCacheEntry,
 ): Promise<void> {
@@ -177,10 +244,15 @@ async function writePersistentHealthCheck(
   } catch {
     // Missing or corrupt cache files are replaced atomically below.
   }
+  const now = Date.now();
+  const retained = Object.entries(current.entries)
+    .filter(([key, value]) => key !== cacheKey && value && value.expiresAt > now)
+    .sort((a, b) => b[1].expiresAt - a[1].expiresAt)
+    .slice(0, MAX_PERSISTED_ENTRIES - 1);
   const next: PersistentHealthCheckCacheFile = {
     schemaVersion: CACHE_SCHEMA_VERSION,
     entries: {
-      ...current.entries,
+      ...Object.fromEntries(retained),
       [cacheKey]: entry,
     },
   };

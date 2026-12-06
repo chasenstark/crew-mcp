@@ -516,8 +516,14 @@ export class AgyAdapter implements AgentAdapter {
   // asks so agy's own session default wins. Keep in lockstep with
   // BUILTIN_ADAPTER_METADATA in registry.ts (proxy/instance parity).
   readonly supportedEfforts: readonly EffortLevel[] = ['low', 'medium', 'high'];
-  private readonly healthCheckCache = new HealthCheckCache();
-  private readonly modelCatalogCache = new ModelCatalogCache();
+  private readonly healthCheckCache = new HealthCheckCache({
+    binary: 'agy',
+    persistKey: 'agy:version',
+  });
+  private readonly modelCatalogCache = new ModelCatalogCache({
+    binary: 'agy',
+    persistKey: 'agy',
+  });
 
   async listModels(options?: { refresh?: boolean }): Promise<AdapterModelCatalog> {
     return this.modelCatalogCache.get(options, async () => {

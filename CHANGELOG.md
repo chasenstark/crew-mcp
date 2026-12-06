@@ -3,6 +3,20 @@
 These entries describe repository versions. Registry publication is a separate
 step; check npm dist-tags for the version available through `latest`.
 
+## 0.29.1 — 2026-12-05
+
+- Cut the fixed cost of every captain tool call from ~75–100 ms to ~3–4 ms on a
+  machine with real PR-watch history. Per-call diagnostics now reuse verified
+  PR-watch and run-state reads until the underlying files change, and skip
+  remedy surfaces that cannot be claimed instead of locking each watch.
+- Share provider `--version` health and model catalogs across serve processes,
+  keyed on the installed binary, for up to 24 hours. `list_agents` and
+  `list_models` no longer start the provider CLIs on almost every call.
+  `CREW_PROBE_CACHE=off` restores per-process caching.
+- Resolve `sonnet`, `opus` and `haiku` without running `claude --help`.
+- Bound the OpenAI-compatible health probe at 5 seconds.
+- Store the health cache under `CREW_HOME` and prune expired entries.
+
 ## 0.28.0 — 2026-11-04
 
 - Supply bounded automatic diffs to OpenAI-compatible read-only reviewers,

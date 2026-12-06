@@ -32,6 +32,7 @@ interface ChatMessage {
 }
 
 const DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_MS = 10 * 60 * 1000;
+const HEALTH_PROBE_TIMEOUT_MS = 5_000;
 
 export interface OpenAiCompatibleAdapterOptions {
   name: string;
@@ -235,6 +236,8 @@ export class OpenAiCompatibleAdapter implements AgentAdapter {
         headers: this.apiKey
           ? { Authorization: `Bearer ${this.apiKey}` }
           : undefined,
+        // A dead or hung local server must not stall list_agents.
+        signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
       });
       if (response.ok) {
         return {

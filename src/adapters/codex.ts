@@ -454,12 +454,20 @@ export class CodexAdapter implements AgentAdapter {
     supportsStructuredDecisions: true,
     supportsPauseForUserInput: false,
   };
-  private readonly healthCheckCache = new HealthCheckCache();
-  private readonly modelCatalogCache = new ModelCatalogCache();
+  private readonly healthCheckCache = new HealthCheckCache({
+    binary: AgentId.CODEX,
+    persistKey: 'codex:version',
+  });
+  private readonly modelCatalogCache: ModelCatalogCache;
   private readonly discoverModels: typeof discoverCodexModels;
 
   constructor(options: CodexAdapterOptions = {}) {
     this.discoverModels = options.discoverModels ?? discoverCodexModels;
+    // An injected discoverer (tests) must never read or write the shared
+    // persisted catalog.
+    this.modelCatalogCache = new ModelCatalogCache(
+      options.discoverModels === undefined ? { binary: AgentId.CODEX, persistKey: 'codex' } : {},
+    );
   }
 
   async listModels(options?: { refresh?: boolean }): Promise<AdapterModelCatalog> {

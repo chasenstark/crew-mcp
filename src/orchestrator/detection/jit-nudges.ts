@@ -8,7 +8,6 @@ import {
   readdirSync,
   readSync,
   realpathSync,
-  statSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -16,7 +15,7 @@ import type { RunStateV1 } from '../run-state.js';
 import { runModeFromState } from '../run-mode.js';
 import { resolveRunDirTtlMs } from '../run-gc.js';
 import type { ClientKind } from '../tools/shared.js';
-import { PrWatchStore } from '../../pr-watch/store.js';
+import { PrWatchStore, type PrWatchBoundedReadResult } from '../../pr-watch/store.js';
 import { derivePrWatchWaiterHealth } from '../../pr-watch/waiter-health.js';
 import {
   claimPrWatchSurface,
@@ -32,6 +31,10 @@ import {
   watchIndexPath,
   type WatchIndexRecord,
 } from '../../utils/watch-index.js';
+import {
+  FileIdentityMemo,
+  statFileIdentity,
+} from '../../utils/file-identity.js';
 
 export const ORPHAN_WATCHER_GRACE_MS = 2 * 60 * 1_000;
 export const MISSING_WATCHER_GRACE_MS = 2 * 60 * 1_000;
@@ -266,7 +269,7 @@ function readPrWatchRecoveryWarnings(args: {
   for (const watchId of store.listWatchIds().slice(0, DETECTION_MAX_RUN_STATES)) {
     let bounded;
     try {
-      bounded = store.readBoundedTail(watchId, PR_WATCH_JIT_TAIL_BYTES);
+      bounded = readBoundedTailMemoized(store, watchId, PR_WATCH_JIT_TAIL_BYTES);
     } catch {
       continue;
     }
@@ -328,7 +331,7 @@ export async function claimPrWatchJitNudge(args: {
     for (const watchId of store.listWatchIds().slice(0, DETECTION_MAX_RUN_STATES)) {
       let bounded;
       try {
-        bounded = store.readBoundedTail(watchId, maxTailBytes);
+        bounded = readBoundedTailMemoized(store, watchId, maxTailBytes);
       } catch {
         continue;
       }
@@ -336,7 +339,7 @@ export async function claimPrWatchJitNudge(args: {
       const initial = bounded.read.state;
       if (resolve(initial.repoRoot) !== expectedRepo) continue;
       const candidate = currentRemedySurface(initial);
-      if (!candidate) continue;
+      if (!candidate || !mayBeClaimable(candidate, now)) continue;
       const warning = remedyWarning(initial);
       if (
         args.maxWarningBytes !== undefined
@@ -407,6 +410,62 @@ export async function auditPrWatchJitNudge(args: {
     via: 'jit',
     now: args.now ?? new Date(),
   }));
+}
+
+/**
+ * Unlocked pre-filter mirroring the locked claim: only a pending surface, or
+ * a claimed one whose lease has expired, can be claimed. Skipping the rest
+ * avoids taking the watch lock just to throw `surface_not_claimable` on
+ * every tool call. The locked mutation still re-checks.
+ */
+function mayBeClaimable(
+  surface: NonNullable<ReturnType<typeof currentRemedySurface>>,
+  now: Date,
+): boolean {
+  if (surface.state === 'pending') return true;
+  return surface.state === 'claimed'
+    && surface.claimLeaseExpiresAt !== undefined
+    && Date.parse(surface.claimLeaseExpiresAt) <= now.getTime();
+}
+
+// Per-process memo of verified bounded PR-watch reads. Every captain tool
+// call scans every watch; without this, each call re-parsed and re-hashed
+// each watch's full state several times (tens to hundreds of ms per call,
+// growing with watch history). The key is the identity of state.json and
+// the append-only ledger, taken before the read, so any commit by any
+// process (waiter heartbeat, CLI effect, another serve) changes the key and
+// forces a fresh verified read. This path is diagnostic only: claims still
+// re-read under the watch lock in mutateBoundedTail.
+const prWatchBoundedTailMemo = new FileIdentityMemo<PrWatchBoundedReadResult>();
+
+function readBoundedTailMemoized(
+  store: PrWatchStore,
+  watchId: string,
+  maxTailBytes: number,
+): PrWatchBoundedReadResult {
+  const watchDir = store.watchDir(watchId);
+  const cache = statFileIdentity(join(watchDir, 'state.json'));
+  const ledger = statFileIdentity(join(watchDir, 'events.jsonl'));
+  const identity = [cache?.identity ?? '-', ledger?.identity ?? '-', String(maxTailBytes)].join('|');
+  const cached = prWatchBoundedTailMemo.get(watchDir, identity);
+  if (cached !== undefined) return cached;
+  const result = store.readBoundedTail(watchId, maxTailBytes);
+  if (cache?.racy || ledger?.racy) {
+    prWatchBoundedTailMemo.delete(watchDir);
+  } else {
+    prWatchBoundedTailMemo.set(watchDir, identity, result);
+  }
+  return result;
+}
+
+// Run states are rewritten atomically on every lifecycle change, so the same
+// identity memo turns the per-call scan of every run dir into stats.
+const runStateMemo = new FileIdentityMemo<RunStateV1>();
+
+/** Test seam: drop the per-process detection memos. */
+export function resetJitNudgeMemosForTest(): void {
+  prWatchBoundedTailMemo.clear();
+  runStateMemo.clear();
 }
 
 function currentRemedySurface(state: ReturnType<PrWatchStore['read']>['state']) {
@@ -537,14 +596,11 @@ function readBoundedRunStates(args: {
 }
 
 function readRunState(path: string): RunStateV1 | undefined {
-  let size: number;
-  try {
-    size = statSync(path).size;
-  } catch (err) {
-    if (isEnoent(err)) return undefined;
-    throw err;
-  }
-  if (size > MAX_RUN_STATE_BYTES) throw new Error(`Run state exceeds detection cap: ${path}`);
+  const stat = statFileIdentity(path);
+  if (stat === undefined) return undefined;
+  const cached = runStateMemo.get(path, stat.identity);
+  if (cached !== undefined) return cached;
+  if (stat.size > MAX_RUN_STATE_BYTES) throw new Error(`Run state exceeds detection cap: ${path}`);
   const parsed = JSON.parse(readFileSync(path, 'utf-8')) as RunStateV1;
   if (
     !parsed
@@ -553,6 +609,8 @@ function readRunState(path: string): RunStateV1 | undefined {
     || typeof parsed.status !== 'string'
     || !Array.isArray(parsed.prompts)
   ) throw new Error(`Invalid run state: ${path}`);
+  if (stat.racy) runStateMemo.delete(path);
+  else runStateMemo.set(path, stat.identity, parsed);
   return parsed;
 }
 
